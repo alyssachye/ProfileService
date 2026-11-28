@@ -28,6 +28,7 @@ CREATE TABLE CW2.Users (
     CompletedTrailsCount INT NOT NULL DEFAULT 0,
     FOREIGN KEY (LocationID) REFERENCES CW2.Locations(LocationID)
 );
+CREATE UNIQUE INDEX UX_Users_Email ON CW2.Users(Email) WHERE Email IS NOT NULL;
 
 -- 4. Create Linked & Child Tables (with ON DELETE CASCADE)
 CREATE TABLE CW2.UserActivities (
