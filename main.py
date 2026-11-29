@@ -1,14 +1,17 @@
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Depends
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from typing import Optional
 import pyodbc
 import requests
+import secrets
+import time
 import os
 
 app = FastAPI(
     title="Country Trust - ProfileService API",
     description="RESTful microservice for managing Trail App user profiles, preferences, and roles.",
-    version="1.0.0"
+    version="1.1.0"
 )
 
 # --- DATABASE CONNECTION ---
@@ -49,23 +52,67 @@ class UserUpdate(BaseModel):
     role: Optional[str] = Field(None, max_length=30, example="General User")
     location_id: Optional[int] = Field(None, example=2)
 
-# --- HELPER: VERIFY ADMIN ROLE ---
-def require_admin(requester_email: Optional[str]):
-    if not requester_email:
-        raise HTTPException(status_code=401, detail="Missing 'X-User-Email' header for role verification.")
+# --- SESSION & ROLE-BASED ACCESS CONTROL (OWASP A01 Mitigation) ---
+ACTIVE_SESSIONS: dict[str, dict] = {}
+SESSION_TTL_SECONDS = 60 * 30  # 30-minute session expiry
+security = HTTPBearer(auto_error=False)
+
+def _issue_session(user_id: int, role: str) -> str:
+    token = secrets.token_hex(32)
+    ACTIVE_SESSIONS[token] = {
+        "user_id": user_id,
+        "role": role,
+        "expires_at": time.time() + SESSION_TTL_SECONDS
+    }
+    return token
+
+def _get_session(creds: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> dict:
+    if not creds or creds.scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Missing or malformed Authorization header.")
+    sess = ACTIVE_SESSIONS.get(creds.credentials)
+    if not sess:
+        raise HTTPException(status_code=401, detail="Invalid session token.")
+    if sess["expires_at"] < time.time():
+        ACTIVE_SESSIONS.pop(creds.credentials, None)
+        raise HTTPException(status_code=401, detail="Session token expired.")
+    return sess
+
+def require_admin(session: dict = Depends(_get_session)) -> dict:
+    if session["role"] != "Administrator":
+        raise HTTPException(status_code=403, detail="Access denied: Administrator role required.")
+    return session
+
+def owner_or_admin(user_id: int, session: dict = Depends(_get_session)) -> dict:
+    if session["role"] != "Administrator" and session["user_id"] != user_id:
+        raise HTTPException(status_code=403, detail="Access denied: You may only access your own profile.")
+    return session
+
+# --- INTERNAL DB UPDATE HELPER ---
+def _perform_user_update(user_id: int, data: UserUpdate, allow_role_change: bool = False):
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT Role FROM CW2.Users WHERE Email = ?", (requester_email,))
-    row = cursor.fetchone()
+    cursor.execute("SELECT UserID, Role FROM CW2.Users WHERE UserID = ?", (user_id,))
+    existing = cursor.fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="User profile not found.")
+
+    # Only administrators can modify roles; general users retain their existing role
+    effective_role = data.role if (allow_role_change and data.role) else existing[1]
+
+    cursor.execute(
+        "EXEC CW2.UpdateUser @UserID = ?, @Username = ?, @Email = ?, @Role = ?, @LocationID = ?",
+        (user_id, data.username, data.email, effective_role, data.location_id)
+    )
+    conn.commit()
     conn.close()
-    if not row or row[0] != "Administrator":
-        raise HTTPException(status_code=403, detail="Access denied: Administrator role required.")
+    return {"message": "Profile updated successfully", "user_id": user_id}
 
 # --- ENDPOINTS ---
 
 @app.post("/auth/login", tags=["Authentication"])
 def login(credentials: LoginRequest):
-    """Authenticates user via the Plymouth Authenticator API and returns their local Trail App role."""
+    """Authenticates user via the Plymouth Authenticator API and issues a session Bearer token."""
     auth_url = "https://web.socem.plymouth.ac.uk/COMP2001/auth/api/users"
     try:
         resp = requests.post(auth_url, json={"email": credentials.email, "password": credentials.password}, timeout=10)
@@ -85,8 +132,13 @@ def login(credentials: LoginRequest):
     if not user:
         raise HTTPException(status_code=404, detail="Authenticated externally, but no local Trail App profile exists.")
 
+    token = _issue_session(user_id=user[0], role=user[3])
+
     return {
         "message": "Authentication successful",
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": SESSION_TTL_SECONDS,
         "user_id": user[0],
         "username": user[1],
         "email": user[2],
@@ -110,7 +162,7 @@ def create_user_profile(user: UserCreate):
     return {"message": "Profile created successfully", "user_id": new_id, "username": user.username}
 
 @app.get("/users/{user_id}", tags=["General User"])
-def get_user_profile(user_id: int):
+def get_user_profile(user_id: int, session: dict = Depends(owner_or_admin)):
     """User Story: As a user, I wish to view my profile page to review my statistics and saved trails."""
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -148,25 +200,12 @@ def get_user_profile(user_id: int):
     }
 
 @app.put("/users/{user_id}", tags=["General User"])
-def update_user_profile(user_id: int, data: UserUpdate):
+def update_user_profile(user_id: int, data: UserUpdate, session: dict = Depends(owner_or_admin)):
     """User Story: As a user, I want to update my profile information, such as username and preferences."""
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT UserID FROM CW2.Users WHERE UserID = ?", (user_id,))
-    if not cursor.fetchone():
-        conn.close()
-        raise HTTPException(status_code=404, detail="User profile not found.")
-
-    cursor.execute(
-        "EXEC CW2.UpdateUser @UserID = ?, @Username = ?, @Email = ?, @Role = ?, @LocationID = ?",
-        (user_id, data.username, data.email, data.role, data.location_id)
-    )
-    conn.commit()
-    conn.close()
-    return {"message": "Profile updated successfully", "user_id": user_id}
+    return _perform_user_update(user_id, data, allow_role_change=False)
 
 @app.delete("/users/{user_id}", tags=["General User"])
-def delete_user_profile(user_id: int):
+def delete_user_profile(user_id: int, session: dict = Depends(owner_or_admin)):
     """User Story: As a user, I want to delete my profile and all associated data."""
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -183,9 +222,8 @@ def delete_user_profile(user_id: int):
 # --- ADMINISTRATOR ENDPOINTS ---
 
 @app.get("/admin/users", tags=["Administrator"])
-def admin_view_all_users(x_user_email: Optional[str] = Header(None, description="Enter admin email, e.g. grace@plymouth.ac.uk")):
+def admin_view_all_users(session: dict = Depends(require_admin)):
     """Admin Story: As an administrator, I wish to view any user's profile."""
-    require_admin(x_user_email)
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("EXEC CW2.ReadAllUsers")
@@ -201,13 +239,11 @@ def admin_view_all_users(x_user_email: Optional[str] = Header(None, description=
     ]
 
 @app.put("/admin/users/{user_id}", tags=["Administrator"])
-def admin_edit_user(user_id: int, data: UserUpdate, x_user_email: Optional[str] = Header(None)):
+def admin_edit_user(user_id: int, data: UserUpdate, session: dict = Depends(require_admin)):
     """Admin Story: As an administrator, I wish to edit a user's profile."""
-    require_admin(x_user_email)
-    return update_user_profile(user_id, data)
+    return _perform_user_update(user_id, data, allow_role_change=True)
 
 @app.delete("/admin/users/{user_id}", tags=["Administrator"])
-def admin_delete_user(user_id: int, x_user_email: Optional[str] = Header(None)):
+def admin_delete_user(user_id: int, session: dict = Depends(require_admin)):
     """Admin Story: As an administrator, I wish to delete a user's profile."""
-    require_admin(x_user_email)
-    return delete_user_profile(user_id)
+    return delete_user_profile(user_id, session=session)
